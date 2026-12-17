@@ -1,0 +1,216 @@
+
+name: Build SkinBody
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Setup Java
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # 3. Detect source ZIP
+      - name: Detect SkinBody source ZIP
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          candidates = []
+
+          for path in Path(".").rglob("*.zip"):
+              if ".git" in path.parts or "output" in path.parts:
+                  continue
+
+              if not path.name.lower().startswith("skinbody"):
+                  continue
+
+              try:
+                  with zipfile.ZipFile(path) as archive:
+                      names = archive.namelist()
+
+                      if not any(
+                          x.endswith((
+                              "pom.xml",
+                              "build.gradle",
+                              "build.gradle.kts",
+                              "gradlew"
+                          ))
+                          for x in names
+                      ):
+                          continue
+
+                      match = re.search(
+                          r'(\d+(?:[._-]\d+)*)',
+                          path.stem
+                      )
+
+                      version = (
+                          tuple(map(int, re.findall(
+                              r'\d+', match.group(1)
+                          )))
+                          if match else (0,)
+                      )
+
+                      candidates.append((version, str(path)))
+
+              except (zipfile.BadZipFile, OSError):
+                  continue
+
+          if not candidates:
+              raise SystemExit(
+                  "ERROR: SkinBody source ZIP tidak ditemukan!"
+              )
+
+          candidates.sort(reverse=True)
+          selected = candidates[0][1]
+
+          print("Selected ZIP:", selected)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"zip_path={selected}\n")
+          PY
+
+      # 4. Extract source
+      - name: Extract source
+        shell: bash
+        env:
+          ZIP_PATH: ${{ steps.detect.outputs.zip_path }}
+        run: |
+          set -euo pipefail
+
+          rm -rf source
+          mkdir -p source
+
+          python3 - <<'PY'
+          import os
+          import zipfile
+          from pathlib import Path
+
+          archive_path = Path(os.environ["ZIP_PATH"])
+          destination = Path("source").resolve()
+
+          with zipfile.ZipFile(archive_path) as archive:
+              for member in archive.infolist():
+                  target = (
+                      destination / member.filename
+                  ).resolve()
+
+                  if not target.is_relative_to(destination):
+                      raise SystemExit(
+                          f"Unsafe ZIP path: {member.filename}"
+                      )
+
+              archive.extractall(destination)
+
+          print("Extraction successful.")
+          PY
+
+          find source -maxdepth 5 -type f | sort | head -200
+
+      # 5. Detect build system
+      - name: Detect build system
+        id: buildsystem
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          POM=$(find source -type f \
+            -name pom.xml -print -quit)
+
+          GRADLE=$(find source -type f \
+            \( -name build.gradle -o \
+               -name build.gradle.kts \) \
+            -print -quit)
+
+          if [ -n "$POM" ]; then
+            echo "type=maven" >> "$GITHUB_OUTPUT"
+            echo "project_dir=$(dirname "$POM")" >> "$GITHUB_OUTPUT"
+
+          elif [ -n "$GRADLE" ]; then
+            echo "type=gradle" >> "$GITHUB_OUTPUT"
+            echo "project_dir=$(dirname "$GRADLE")" >> "$GITHUB_OUTPUT"
+
+          else
+            echo "::error::Maven atau Gradle project tidak ditemukan!"
+            exit 1
+          fi
+
+      # 6. Build Maven
+      - name: Build with Maven
+        if: steps.buildsystem.outputs.type == 'maven'
+        working-directory: ${{ steps.buildsystem.outputs.project_dir }}
+        run: |
+          mvn -B -ntp clean package
+
+      # 7. Build Gradle
+      - name: Build with Gradle
+        if: steps.buildsystem.outputs.type == 'gradle'
+        working-directory: ${{ steps.buildsystem.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -e
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew clean build
+          else
+            gradle clean build
+          fi
+
+      # 8. Collect artifacts
+      - name: Collect build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p output
+
+          find source -type f \
+            \( -path "*/target/*.jar" \
+            -o -path "*/build/libs/*.jar" \) \
+            ! -name "*-sources.jar" \
+            ! -name "*-javadoc.jar" \
+            -exec cp -t output/ {} +
+
+          if ! find output -name "*.jar" | grep -q .; then
+            echo "::error::Tidak ada file JAR hasil build!"
+            exit 1
+          fi
+
+          echo "Build output:"
+          ls -lh output/
+
+      # 9. Upload artifacts
+      - name: Upload SkinBody
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkinBody-Build
+          path: output/*.jar
+          if-no-files-found: error
+          retention-days: 14
+          
